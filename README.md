@@ -10,7 +10,8 @@ GitHub Actions :
   ressources industrielles, qui ne se gagnent que dans ces modes).
 - 🏆 **Leaderboard du jour** — chaque soir, le **top 5** des joueurs des dernières
   ~24h, classé par **WN8 de session** (perf réelle par bataille, pas par volume).
-  Chaque joueur affiche : WN8, tier moyen, dégâts moyens, spot moyen et % de victoires.
+  Chaque joueur affiche : WN8, WNX, dégâts, assistance et spot moyens, % de victoires.
+  La période exacte couverte (depuis le snapshot précédent) est en pied de message.
 - 🎖️ **Promotion auto** (GR0UT) — chaque jour, passe les **recrues → soldat** après
   `PROMOTE_AFTER_DAYS` jours (défaut 30) et poste la liste des promus sur Discord.
 - 🏰 **Top contributeurs Bastion** — classement positif des joueurs qui font le
@@ -67,12 +68,14 @@ recrues à passer soldat à la main**, jusqu'à ce que tu recolles le cookie.
   l'endpoint est indisponible, la section est simplement omise.
 - `main.py leaderboard` : compare les stats **par char** (`wot/tanks/stats`) à un
   **snapshot quotidien** (`snapshot.json`, committé automatiquement d'un run à l'autre)
-  pour calculer la **WN8 de session** de chaque joueur. La WN8 utilise la table de
-  valeurs attendues officielle embarquée dans `wn8exp.json` (source XVM) et le tier
-  moyen via `wot/encyclopedia/vehicles`. Pour rester léger, seuls les joueurs ayant
-  joué depuis le dernier snapshot sont re-interrogés char par char. Le snapshot
-  archive aussi l'assistance (spot, chenilles, étourdissement) et les batailles
-  survécues de chaque char, pour analyser la forme récente (non utilisées par la WN8).
+  pour calculer la **WN8** et la **WNX de session** de chaque joueur (classement par
+  WN8). Valeurs attendues : tables **tomato.gg** (`wn8exp.json`, `wnxexp.json`),
+  rafraîchies à chaque run et committées avec le snapshot ; si tomato.gg ne répond
+  pas, les fichiers committés servent de secours. La WNX suit la formule publiée par
+  tomato.gg (assistance = repérage + chenilles + étourdissement, pondérée 0,67).
+  Toutes les stats affichées portent sur les batailles cotées en WN8 ; les autres
+  (chars trop récents) sont signalées « +N non cotées ». Pour rester léger, seuls les
+  joueurs ayant joué depuis le dernier snapshot sont re-interrogés char par char.
 - `main.py announce` : poste une **annonce ponctuelle** (« Mise à jour du calcul des
   stats par SEBonduel ») détaillant le passage au classement WN8. Déclenchable à la
   main via *Actions → Annonce mise à jour stats → Run workflow*.
@@ -107,12 +110,15 @@ recrues à passer soldat à la main**, jusqu'à ce que tu recolles le cookie.
 | `WG_PORTAL_BASE` | `https://eu.wargaming.net` | Base du portail clan (change de région au besoin) |
 | `MIN_BATTLES` | `5` | Minimum de batailles pour figurer au leaderboard |
 | `TOP_N` | `5` | Nombre de joueurs affichés au classement |
-| `WN8_EXP_FILE` | `wn8exp.json` | Table des valeurs attendues WN8 (XVM) |
+| `WN8_EXP_FILE` | `wn8exp.json` | Table des valeurs attendues WN8 (tomato.gg) |
+| `WNX_EXP_FILE` | `wnxexp.json` | Table des valeurs attendues WNX (tomato.gg) |
 | `DRY_RUN` | — | `1` = n'envoie rien, affiche dans la console |
 
-> **`wn8exp.json`** est la table officielle des valeurs attendues (source XVM). Pour
-> la mettre à jour de temps en temps :
-> `curl -sSL -o wn8exp.json https://static.modxvm.com/wn8-data-exp/json/wn8exp.json`
+> **Tables WN8/WNX** : mises à jour automatiquement à chaque leaderboard depuis
+> tomato.gg (la table XVM n'est plus maintenue depuis 2024). La WNX vient du JSON
+> `https://api.tomato.gg/api/wnx/wnx-expected-values.json` ; la WN8 est extraite de la
+> page `https://tomato.gg/wnx/`. Si l'extraction échoue (moins de 800 chars lus), le
+> run garde les fichiers committés et l'écrit dans les logs (`warn: table …`).
 
 ## Test en local
 
@@ -129,5 +135,5 @@ python main.py leaderboard    # 1er run = baseline ; le classement arrive au run
   base, le classement apparaît dès le run suivant.
 - Les joueurs au **profil privé** ne peuvent pas être classés (stats masquées) ; ils
   sont ignorés du leaderboard et signalés à part dans le radar d'inactivité.
-- Horaires des crons en UTC (leaderboard 21:00 UTC ≈ 23h Paris été ; inactivité lundi
+- Horaires des crons en UTC (leaderboard 21:17 UTC ≈ 22h17 Paris hiver, 23h17 été ; inactivité lundi
   08:00 UTC). Ajuste dans `.github/workflows/` au besoin.
