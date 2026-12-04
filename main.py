@@ -13,6 +13,7 @@ que le workflow GitHub Actions committe d'un run à l'autre.
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -49,7 +50,8 @@ BASTION_TOP_N = int(os.environ.get("BASTION_TOP_N", "10"))
 # Jour où le Top Bastion est ajouté au leaderboard (lun=0 … dim=6). Défaut dimanche.
 BASTION_TOP_WEEKDAY = int(os.environ.get("BASTION_TOP_WEEKDAY", "6"))
 SNAPSHOT_FILE = os.environ.get("SNAPSHOT_FILE", "snapshot.json")
-WN8_EXP_FILE = os.environ.get("WN8_EXP_FILE", "wn8exp.json")  # valeurs attendues (XVM)
+WN8_EXP_FILE = os.environ.get("WN8_EXP_FILE", "wn8exp.json")  # valeurs attendues WN8
+WNX_EXP_FILE = os.environ.get("WNX_EXP_FILE", "wnxexp.json")  # valeurs attendues WNX
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 
 # --- Promotion auto recrue -> soldat (GR0UT uniquement) ----------------------
@@ -195,21 +197,24 @@ def fetch_tank_stats(account_id):
     return out
 
 
-def fetch_tank_tiers(tank_ids):
-    """{tank_id: tier} depuis l'encyclopédie, pour le tier moyen de session."""
-    out = {}
-    ids = list(tank_ids)
-    for i in range(0, len(ids), 100):
-        chunk = ids[i:i + 100]
-        data = api_get("wot/encyclopedia/vehicles",
-                       tank_id=",".join(map(str, chunk)), fields="tier")
-        for k, v in (data or {}).items():
-            if v and v.get("tier"):
-                out[int(k)] = v["tier"]
-    return out
+# --- Valeurs attendues WN8 / WNX (tomato.gg) ---------------------------------
+# La table XVM n'est plus mise à jour depuis 2024 : les chars sortis depuis
+# n'avaient pas de valeurs attendues et leurs batailles étaient ignorées.
+# On utilise donc les tables de tomato.gg, recalculées en continu :
+#   - WNX : publiée en JSON ;
+#   - WN8 : publiée seulement dans la page https://tomato.gg/wnx/ (données
+#     sérialisées dans le HTML), d'où on l'extrait.
+# À chaque leaderboard on rafraîchit wn8exp.json / wnxexp.json. Si tomato.gg est
+# indisponible ou si son format change, on garde les fichiers committés.
+TOMATO_WNX_JSON = "https://api.tomato.gg/api/wnx/wnx-expected-values.json"
+TOMATO_WNX_PAGE = "https://tomato.gg/wnx/"
+MIN_TABLE_SIZE = 800  # garde-fou : une table plus petite = extraction ratée
+WN8_KEYS = ("expDamage", "expFrag", "expSpot", "expDef", "expWinRate")
+WNX_KEYS = ("expected_damage", "expected_frags", "expected_spots",
+            "expected_assistance")
+_TOMATO_TANK = re.compile(r"\{tank_id:(\d+),[^{}]*\}")
+_TOMATO_NUM = re.compile(r"(\w+):(-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)(?=[,}])")
 
-
-# --- WN8 ---------------------------------------------------------------------
 
 def load_expected():
     """{tank_id: (expDamage, expFrag, expSpot, expDef, expWinRate)} depuis wn8exp.json."""
@@ -218,13 +223,101 @@ def load_expected():
             raw = json.load(fh)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
-    return {int(t["IDNum"]): (t["expDamage"], t["expFrag"], t["expSpot"],
-                              t["expDef"], t["expWinRate"])
+    return {int(t["IDNum"]): tuple(t[k] for k in WN8_KEYS)
+            for t in raw.get("data", [])}
+
+
+def load_expected_wnx():
+    """{tank_id: (dmg, frags, spots, assist)} depuis wnxexp.json."""
+    try:
+        with open(WNX_EXP_FILE, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return {int(t["tank_id"]): tuple(t[k] for k in WNX_KEYS)
             for t in raw.get("data", [])}
 
 
 EXPECTED = load_expected()
+EXPECTED_WNX = load_expected_wnx()
 
+
+def _valid_row(row, keys):
+    """Toutes les valeurs attendues présentes, numériques et > 0."""
+    return all(isinstance(row.get(k), (int, float)) and row[k] > 0 for k in keys)
+
+
+def parse_tomato_wn8(html):
+    """Extrait la table WN8 de la page tomato.gg/wnx : [{IDNum, expDamage, …}]."""
+    rows = {}
+    for m in _TOMATO_TANK.finditer(html):
+        vals = {k: float(v) for k, v in _TOMATO_NUM.findall(m.group(0))}
+        if all(k in vals for k in WN8_KEYS):
+            row = {"IDNum": int(m.group(1)), **{k: vals[k] for k in WN8_KEYS}}
+            if _valid_row(row, WN8_KEYS):
+                rows[row["IDNum"]] = row
+    return list(rows.values())
+
+
+def _write_table(path, id_key, new_rows, header):
+    """Fusionne new_rows dans le fichier (les nouvelles valeurs priment, les chars
+    absents de la source gardent leur ancienne valeur). Ne réécrit que si ça change."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError):
+        old = {}
+    merged = {int(r[id_key]): r for r in old.get("data", [])}
+    merged.update({int(r[id_key]): r for r in new_rows})
+    data = [merged[k] for k in sorted(merged)]
+    if data == old.get("data"):
+        return False
+    # Une ligne par char : diffs git lisibles.
+    body = ",\n".join(json.dumps(r, ensure_ascii=False) for r in data)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"header": ' + json.dumps(header, ensure_ascii=False)
+                 + ',\n"data": [\n' + body + "\n]}\n")
+    return True
+
+
+def refresh_expected():
+    """Met à jour les tables WN8/WNX depuis tomato.gg (fichiers locaux en secours)."""
+    global EXPECTED, EXPECTED_WNX
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        r = SESSION.get(TOMATO_WNX_PAGE, timeout=30)
+        r.raise_for_status()
+        rows = parse_tomato_wn8(r.text)
+        if len(rows) < MIN_TABLE_SIZE:
+            raise ValueError(f"seulement {len(rows)} chars extraits")
+        changed = _write_table(WN8_EXP_FILE, "IDNum", rows, {
+            "source": "tomato.gg", "url": TOMATO_WNX_PAGE, "version": today})
+        print(f"  table WN8 tomato.gg : {len(rows)} chars"
+              f"{' (mise à jour)' if changed else ''}.")
+    except Exception as exc:  # noqa: BLE001 : on retombe sur le fichier local
+        print(f"  warn: table WN8 non rafraîchie ({exc}) ; fichier local conservé.")
+    try:
+        r = SESSION.get(TOMATO_WNX_JSON, timeout=30)
+        r.raise_for_status()
+        payload = r.json()
+        rows = [{"tank_id": int(t["tank_id"]),
+                 **{k: round(float(t[k]), 4) for k in WNX_KEYS}}
+                for t in payload.get("data", [])
+                if _valid_row(t, WNX_KEYS)]
+        if len(rows) < MIN_TABLE_SIZE:
+            raise ValueError(f"seulement {len(rows)} chars")
+        version = (payload.get("meta") or {}).get("updated", today)
+        changed = _write_table(WNX_EXP_FILE, "tank_id", rows, {
+            "source": "tomato.gg", "url": TOMATO_WNX_JSON, "version": version})
+        print(f"  table WNX tomato.gg : {len(rows)} chars"
+              f"{' (mise à jour)' if changed else ''}.")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  warn: table WNX non rafraîchie ({exc}) ; fichier local conservé.")
+    EXPECTED = load_expected()
+    EXPECTED_WNX = load_expected_wnx()
+
+
+# --- WN8 / WNX de session -----------------------------------------------------
 
 def session_wn8(sess):
     """WN8 de session (formule officielle) sur des deltas par char, ou None si incalculable.
@@ -258,6 +351,31 @@ def session_wn8(sess):
     c_def = max(0, min(c_dmg + 0.1, (r_def - 0.10) / 0.90))
     return (980 * c_dmg + 210 * c_dmg * c_frag + 155 * c_frag * c_spot
             + 75 * c_def * c_frag + 145 * min(1.8, c_win))
+
+
+def session_wnx(sess):
+    """WNX de session (formule tomato.gg « calculateOverallWNX »), ou None.
+
+    L'assistance (repérage + chenilles + étourdissement, comme tomato.gg) compte
+    pour 0,67 des dégâts. Les chars sans valeurs attendues WNX, ou dont
+    l'assistance de session est inconnue (baseline d'ancien format), sont ignorés.
+    """
+    d = f = s = a = ed = ef = es = ea = 0.0
+    for tid, x in sess.items():
+        exp = EXPECTED_WNX.get(int(tid))
+        if not exp or x.get("assist") is None:
+            continue
+        b = x["battles"]
+        d += x["damage"]; f += x["frags"]; s += x["spot"]; a += x["assist"]
+        ed += exp[0] * b; ef += exp[1] * b; es += exp[2] * b; ea += exp[3] * b
+    if ed <= 0 or ef <= 0 or es <= 0:
+        return None
+    r_dmg = (d + 0.67 * a) / (ed + 0.67 * ea)
+    c_dmg = max(0, min(r_dmg - 0.22, (r_dmg - 0.22) / (1 - 0.22)))
+    c_frag = max(0, min(c_dmg + 0.4, (f / ef - 0.12) / (1 - 0.12)))
+    c_spot = max(0, min(c_dmg + 0.2, (s / es - 0.38) / (1 - 0.38)))
+    raw = 750 * c_dmg + 200 * c_frag + 50 * c_spot
+    return raw * (raw / 1000) ** 0.45 * 1.65
 
 
 # --- Discord -----------------------------------------------------------------
@@ -416,6 +534,12 @@ def _delta_session(cur, base):
         db = c[0] - (b0[0] if b0 else 0)
         if db <= 0:
             continue
+        # Assistance (repérage + chenilles + étourdissement) : connue seulement si
+        # les deux relevés ont le format à 10 champs (anciennes baselines : 6).
+        if len(c) >= 9 and (b0 is None or len(b0) >= 9):
+            assist = sum(c[6:9]) - (sum(b0[6:9]) if b0 else 0)
+        else:
+            assist = None
         sess[tid] = {
             "battles": db,
             "wins": c[1] - (b0[1] if b0 else 0),
@@ -423,8 +547,63 @@ def _delta_session(cur, base):
             "frags": c[3] - (b0[3] if b0 else 0),
             "spot": c[4] - (b0[4] if b0 else 0),
             "defp": c[5] - (b0[5] if b0 else 0),
+            "assist": assist,
         }
     return sess
+
+
+def _fmt_paris(ts):
+    """Horodatage court en heure de Paris : « mer. 3/12 21:56 »."""
+    d = datetime.fromtimestamp(ts, ZoneInfo("Europe/Paris"))
+    return f"{JOURS_FR[d.weekday()][:3]}. {d.day}/{d.month:02d} {d:%H:%M}"
+
+
+def _thousands(x):
+    return f"{x:,.0f}".replace(",", " ")
+
+
+def rank_sessions(session, members):
+    """Lignes du classement, triées par WN8 de session décroissante.
+
+    Toutes les stats affichées portent sur les mêmes batailles que la WN8 : celles
+    des chars présents dans la table WN8. Les autres (chars d'événement…) sont
+    seulement comptées à part, et le minimum de batailles porte sur les cotées.
+    """
+    rows = []
+    for aid, sess in session.items():
+        rated = {t: s for t, s in sess.items() if int(t) in EXPECTED}
+        battles = sum(s["battles"] for s in rated.values())
+        if battles < MIN_BATTLES:
+            continue
+        wn8 = session_wn8(rated)
+        if wn8 is None:
+            continue
+        known = [s for s in rated.values() if s["assist"] is not None]
+        known_b = sum(s["battles"] for s in known)
+        rows.append({
+            "name": members.get(aid, aid), "wn8": wn8, "wnx": session_wnx(rated),
+            "battles": battles,
+            "unrated": sum(s["battles"] for s in sess.values()) - battles,
+            "avg_dmg": sum(s["damage"] for s in rated.values()) / battles,
+            "avg_assist": (sum(s["assist"] for s in known) / known_b) if known_b else None,
+            "avg_spot": sum(s["spot"] for s in rated.values()) / battles,
+            "winrate": 100 * sum(s["wins"] for s in rated.values()) / battles,
+        })
+    rows.sort(key=lambda r: r["wn8"], reverse=True)
+    return rows
+
+
+def format_row(i, r):
+    """Deux lignes Discord pour le joueur de rang i (0-indexé)."""
+    wnx = _thousands(r["wnx"]) if r["wnx"] is not None else "n/d"
+    stats = [f"{r['battles']} batailles", f"moy. {_thousands(r['avg_dmg'])} dmg"]
+    if r["avg_assist"] is not None:
+        stats.append(f"{_thousands(r['avg_assist'])} assist")
+    stats += [f"{r['avg_spot']:.1f} spot", f"{r['winrate']:.0f}% WR"]
+    n = r["unrated"]
+    extra = f" (+{n} non cotée{'s' if n > 1 else ''})" if n else ""
+    return (f"{rank_marker(i)} **{r['name']}** · WN8 **{_thousands(r['wn8'])}**"
+            f" · WNX {wnx}\n　{' · '.join(stats)}{extra}")
 
 
 def report_leaderboard(clan_id, name, webhook, snapshot_all):
@@ -476,64 +655,35 @@ def report_leaderboard(clan_id, name, webhook, snapshot_all):
         if sess:
             session[aid] = sess
 
-    snapshot_all[key] = {"taken_at": datetime.now(timezone.utc).isoformat(),
-                         "players": new_players}
+    now = datetime.now(timezone.utc)
+    snapshot_all[key] = {"taken_at": now.isoformat(), "players": new_players}
 
     if prev_players is None:
         print(f"leaderboard[{name}]: snapshot initial ({len(new_players)} joueurs), "
               "classement au prochain run.")
         return
 
-    tiers = fetch_tank_tiers({int(tid) for s in session.values() for tid in s})
-
-    rows = []
-    for aid, sess in session.items():
-        battles = sum(s["battles"] for s in sess.values())
-        if battles < MIN_BATTLES:
-            continue
-        wn8 = session_wn8(sess)
-        if wn8 is None:
-            continue
-        dmg = sum(s["damage"] for s in sess.values())
-        spot = sum(s["spot"] for s in sess.values())
-        wins = sum(s["wins"] for s in sess.values())
-        tier_b = sum(s["battles"] for tid, s in sess.items() if int(tid) in tiers)
-        tier_w = sum(tiers[int(tid)] * s["battles"]
-                     for tid, s in sess.items() if int(tid) in tiers)
-        rows.append({
-            "name": members.get(aid, aid), "wn8": wn8, "battles": battles,
-            "avg_dmg": dmg / battles, "avg_spot": spot / battles,
-            "winrate": 100 * wins / battles,
-            "avg_tier": (tier_w / tier_b) if tier_b else 0,
-        })
-
-    rows.sort(key=lambda r: r["wn8"], reverse=True)
+    rows = rank_sessions(session, members)
     top = rows[:TOP_N]
     if not top:
         desc = (f"Personne n'a joué au moins {MIN_BATTLES} batailles "
                 "sur la période. 😴")
     else:
-        lines = []
-        for i, r in enumerate(top):
-            line = (
-                f"{rank_marker(i)} **{r['name']}** — WN8 **{r['wn8']:,.0f}**\n"
-                f"　{r['battles']} batailles · tier {r['avg_tier']:.1f} · "
-                f"{r['avg_dmg']:,.0f} dmg/bat · {r['avg_spot']:.1f} spot/bat · "
-                f"{r['winrate']:.0f}% WR"
-            )
-            lines.append(line.replace(",", " "))
-        desc = "\n\n".join(lines)
+        desc = "\n\n".join(format_row(i, r) for i, r in enumerate(top))
 
+    period = f"{_fmt_paris(prev_ts)} → {_fmt_paris(now.timestamp())}" if prev_ts else "?"
     post_embed({
-        "title": f"🏆 {name} — Top {TOP_N} · {today_fr()}",
+        "title": f"🏆 {name} · Top {TOP_N} · {today_fr()}",
         "description": desc,
         "color": 0xF1C40F,
-        "footer": {"text": f"{name} • Clan Stats • WN8 de session · min {MIN_BATTLES} batailles"},
+        "footer": {"text": (f"{name} • Clan Stats • classé par WN8 de session · "
+                            f"min {MIN_BATTLES} batailles • période {period}")},
     }, webhook)
     print(f"leaderboard[{name}]: {len(top)} au podium / {len(rows)} actifs.")
 
 
 def cmd_leaderboard():
+    refresh_expected()
     snapshot_all = load_snapshot_all()
     targets = leaderboard_targets()
     for t in targets:
@@ -553,17 +703,18 @@ def cmd_leaderboard():
 def cmd_announce():
     """Poste une annonce ponctuelle expliquant le nouveau calcul du leaderboard."""
     desc = (
-        "Le classement du soir ne récompense plus le **volume** de parties mais la "
-        "**régularité et la performance réelle**.\n\n"
-        "**Nouveau tri : la WN8 de session** (perf du jour, formule officielle).\n"
-        "Chaque joueur affiche désormais :\n"
-        "• 🎯 **WN8 de la session**\n"
-        "• 🏅 **tier moyen** joué\n"
-        "• 💥 **dégâts moyens** par bataille\n"
-        "• 👁️ **spot moyen** par bataille\n"
+        "Le classement du soir est **plus précis** : les valeurs attendues WN8 "
+        "viennent maintenant de **tomato.gg** et sont mises à jour à chaque run. "
+        "Les chars récents (tier XI, nouvelles branches, chars de récompense) "
+        "comptent enfin dans la WN8.\n\n"
+        "**Tri : la WN8 de session** (perf de la période, formule officielle).\n"
+        "Chaque joueur affiche :\n"
+        "• 🎯 **WN8** et **WNX** de la session (WNX = cote tomato.gg qui compte "
+        "aussi l'assistance)\n"
+        "• 💥 **dégâts**, 🤝 **assistance** et 👁️ **spot** moyens par bataille\n"
         "• ✅ **% de victoires**\n\n"
-        "Fini le classement au total de dégâts/XP : mieux vaut **5 bonnes parties "
-        "qu'une soirée de farm**. Minimum toujours fixé à "
+        "Toutes ces stats portent sur les mêmes batailles que la WN8, et la période "
+        "exacte couverte est indiquée en bas du message. Minimum toujours fixé à "
         f"**{MIN_BATTLES} batailles** pour apparaître au podium."
     )
     embed = {
