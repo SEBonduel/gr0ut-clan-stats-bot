@@ -2,10 +2,11 @@ name: Leaderboard du jour
 
 on:
   schedule:
-    # 21:17 UTC (22h17 Paris l'hiver, 23h17 l'été). Pas à l'heure pile : GitHub
-    # retarde surtout les crons de début d'heure. La période réelle couverte
-    # (depuis le snapshot précédent) est affichée en bas du message.
-    - cron: "17 21 * * *"
+    # SECOURS uniquement. GitHub lance ses crons avec des heures de retard, donc le
+    # vrai déclencheur est le Worker Cloudflare gr0ut-clan-reserves, qui appelle
+    # workflow_dispatch à 21:17 UTC (22h17 Paris l'hiver, 23h17 l'été).
+    # Ce cron ne publie que si le Worker n'a pas tourné (cf. étape "Secours").
+    - cron: "47 23 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -20,11 +21,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Secours - ne rien faire si le leaderboard du jour est déjà parti
+        id: fresh
+        if: github.event_name == 'schedule'
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          from datetime import datetime, timezone
+          try:
+              snap = json.load(open("snapshot.json"))
+              last = max(datetime.fromisoformat(c["taken_at"]) for c in snap.values())
+              age_h = (datetime.now(timezone.utc) - last).total_seconds() / 3600
+          except Exception:
+              age_h = 999
+          # Le Worker publie toutes les 24h : un snapshot de moins de 20h = déjà fait.
+          print(f"skip={'true' if age_h < 20 else 'false'}")
+          EOF
       - uses: actions/setup-python@v5
+        if: steps.fresh.outputs.skip != 'true'
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+        if: steps.fresh.outputs.skip != 'true'
       - name: Post leaderboard
+        if: steps.fresh.outputs.skip != 'true'
         env:
           WG_APP_ID: ${{ secrets.WG_APP_ID }}
           WG_CLAN_ID: ${{ secrets.WG_CLAN_ID }}
@@ -33,6 +53,7 @@ jobs:
           STATS_WEBHOOK_URL: ${{ secrets.STATS_WEBHOOK_URL }}
         run: python main.py leaderboard
       - name: Persist daily snapshot
+        if: steps.fresh.outputs.skip != 'true'
         run: |
           # snapshot + tables WN8/WNX rafraîchies depuis tomato.gg (secours du run suivant)
           if [[ -n "$(git status --porcelain snapshot.json wn8exp.json wnxexp.json)" ]]; then
