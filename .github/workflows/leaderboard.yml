@@ -4,9 +4,9 @@ on:
   schedule:
     # SECOURS uniquement. GitHub lance ses crons avec des heures de retard, donc le
     # vrai déclencheur est le Worker Cloudflare gr0ut-clan-reserves, qui appelle
-    # workflow_dispatch à 21:17 UTC (22h17 Paris l'hiver, 23h17 l'été).
+    # workflow_dispatch à 23h45 heure de Paris (22:45 UTC l'hiver, 21:45 l'été).
     # Ce cron ne publie que si le Worker n'a pas tourné (cf. étape "Secours").
-    - cron: "47 23 * * *"
+    - cron: "23 0 * * *"
   workflow_dispatch: {}
 
 permissions:
